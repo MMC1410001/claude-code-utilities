@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Push a Postman collection (and environments) from a repo to your Postman workspace.
+
+    postman-sync <collection.json> [--env <environment.json> ...]   # create once, update after
+    postman-sync --check                                            # verify key and workspace
+
+Needs POSTMAN_API_KEY (Postman → avatar → Settings → API keys), exported or in
+~/claude_utilities/.env. Optional POSTMAN_WORKSPACE_ID; default is your personal
+"My Workspace".
+
+The file in the repo is the source of truth: an update replaces the collection in Postman, so edit
+the repo, not the collection inside Postman. Environments are merged instead: values typed in
+Postman (e.g. a real API key) are never overwritten; only new variables are added.
+
+What was created is remembered in claude_utilities/state/postman/<collection name>.json, so no
+file is added to the repo.
+"""
+import argparse
+import json
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+UTILS = Path(__file__).resolve().parent.parent
+API = "https://api.getpostman.com"
+STATE_DIR = UTILS / "state" / "postman"
+
+
+def setting(name: str) -> str | None:
+    if os.environ.get(name):
+        return os.environ[name]
+    env_file = UTILS / ".env"
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            key, sep, value = line.strip().partition("=")
+            if sep and key == name and not line.lstrip().startswith("#"):
+                return value.strip().strip('"').strip("'") or None
+    return None
+
+
+def _tls_context() -> ssl.SSLContext:
+    # python.org builds of Python ship without CA certificates; fall back to the macOS bundle.
+    context = ssl.create_default_context()
+    if not context.get_ca_certs() and Path("/etc/ssl/cert.pem").exists():
+        context = ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+    return context
+
+
+TLS = _tls_context()
+
+
+class Postman:
+    def __init__(self, api_key: str) -> None:
+        self.api_key = api_key
+
+    def call(self, method: str, path: str, body: dict | None = None) -> dict:
+        request = urllib.request.Request(
+            API + path,
+            method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"X-API-Key": self.api_key, "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30, context=TLS) as response:
+                return json.loads(response.read() or b"{}")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:300]
+            raise SystemExit(f"Postman API {method} {path} failed: HTTP {exc.code} {detail}") from None
+
+
+def state_file(collection_name: str) -> Path:
+    slug = "".join(c if c.isalnum() else "-" for c in collection_name.lower()).strip("-")
+    return STATE_DIR / f"{slug}.json"
+
+
+def load_state(path: Path) -> dict:
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2) + "\n")
+
+
+def pick_workspace(api: Postman) -> dict:
+    workspaces = api.call("GET", "/workspaces")["workspaces"]
+    wanted = setting("POSTMAN_WORKSPACE_ID")
+    for ws in workspaces:
+        if (wanted and ws["id"] == wanted) or (not wanted and ws.get("type") == "personal"):
+            return ws
+    if not wanted:  # on team plans "My Workspace" may not be typed "personal"
+        for ws in workspaces:
+            if ws["name"] == "My Workspace":
+                return ws
+    names = ", ".join(f'{w["name"]} ({w["id"]})' for w in workspaces)
+    raise SystemExit(f"Workspace not found. Set POSTMAN_WORKSPACE_ID to one of: {names}")
+
+
+def find_by_name(api: Postman, kind: str, workspace_id: str, name: str) -> str | None:
+    """Reuse an existing item with the same name, so a lost state file doesn't create duplicates."""
+    items = api.call("GET", f"/{kind}?workspace={workspace_id}").get(kind, [])
+    return next((item["uid"] for item in items if item["name"] == name), None)
+
+
+def sync_collection(api: Postman, workspace_id: str, state: dict, collection: dict) -> None:
+    collection["info"].pop("_postman_id", None)  # Postman assigns its own id
+    name = collection["info"]["name"]
+    uid = state.get("collection") or find_by_name(api, "collections", workspace_id, name)
+    if uid:
+        api.call("PUT", f"/collections/{uid}", {"collection": collection})
+        print(f"updated collection  {name}")
+    else:
+        uid = api.call("POST", f"/collections?workspace={workspace_id}", {"collection": collection})["collection"]["uid"]
+        print(f"created collection  {name}")
+    state["collection"] = uid
+
+
+def sync_environment(api: Postman, workspace_id: str, state: dict, path: Path) -> None:
+    repo_env = json.loads(path.read_text())
+    name = repo_env["name"]
+    envs = state.setdefault("environments", {})
+    uid = envs.get(name) or find_by_name(api, "environments", workspace_id, name)
+    wanted = [{k: v[k] for k in ("key", "value", "type", "enabled") if k in v} for v in repo_env["values"]]
+    if uid:
+        current = api.call("GET", f"/environments/{uid}")["environment"]["values"]
+        have = {v["key"] for v in current}
+        added = [v for v in wanted if v["key"] not in have]
+        if added:
+            api.call("PUT", f"/environments/{uid}", {"environment": {"name": name, "values": current + added}})
+        print(f"checked environment {name}" + (f" (added {', '.join(v['key'] for v in added)})" if added else ""))
+    else:
+        uid = api.call("POST", f"/environments?workspace={workspace_id}",
+                       {"environment": {"name": name, "values": wanted}})["environment"]["uid"]
+        print(f"created environment {name}")
+    envs[name] = uid
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sync a Postman collection to your workspace.")
+    parser.add_argument("collection", nargs="?", type=Path, help="collection .json (v2.1)")
+    parser.add_argument("--env", action="append", type=Path, default=[], help="environment .json (repeatable)")
+    parser.add_argument("--check", action="store_true", help="only verify the API key and workspace")
+    args = parser.parse_args()
+    if not args.check and not args.collection:
+        parser.error("give a collection file, or --check")
+
+    api_key = setting("POSTMAN_API_KEY")
+    if not api_key:
+        print("POSTMAN_API_KEY is not set (export it or add it to .env). Skipping Postman sync.")
+        return 2
+    api = Postman(api_key)
+    user = api.call("GET", "/me")["user"]
+    workspace = pick_workspace(api)
+    print(f"Postman account: {user.get('username') or user.get('email')} · workspace: {workspace['name']}")
+    if args.check:
+        return 0
+
+    collection = json.loads(args.collection.read_text())
+    state_path = state_file(collection["info"]["name"])
+    state = load_state(state_path)
+    if state.get("workspace") not in (None, workspace["id"]):
+        state = {}  # different workspace: start fresh there
+    state["workspace"] = workspace["id"]
+    sync_collection(api, workspace["id"], state, collection)
+    for path in args.env:
+        sync_environment(api, workspace["id"], state, path)
+    save_state(state_path, state)
+    print("Postman is up to date. In the app, the changes appear within a few seconds.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

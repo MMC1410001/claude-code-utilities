@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Print the page on which each heading starts in a rendered PDF (for the Index "Page" column).
+#   pdf-heading-pages doc.pdf "1. Purpose and scope" "2. ..." ...
+# Takes the LAST page where the heading text appears (the Index itself repeats every title on its
+# first pages). Also prints the pages that carry images (figures).
+set -euo pipefail
+pdf="$1"; shift
+uv run -q --with pypdf python - "$pdf" "$@" <<'PY'
+import sys
+from pypdf import PdfReader
+r = PdfReader(sys.argv[1])
+texts = [" ".join(p.extract_text().split()) for p in r.pages]
+for h in sys.argv[2:]:
+    hits = [i + 1 for i, t in enumerate(texts) if h in t]
+    print(f"{hits[-1] if hits else '?'}\t{h}")
+print("image pages:", [i + 1 for i, p in enumerate(r.pages) if len(p.images)])
+PY

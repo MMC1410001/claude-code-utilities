@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Prepare a markdown file for import as a Google Doc (Drive converts text/markdown).
+# Google's import can't fetch local images, so each image becomes a highlighted
+# placeholder line naming the file to insert (Insert > Image > Upload from computer).
+#
+#   md4gdoc input.md > for_gdoc.md
+set -euo pipefail
+[[ $# -eq 1 ]] || { sed -n '2,7p' "$0"; exit 2; }
+sed -E 's#^!\[([^]]*)\]\(([^)]*)\)#> **[ \1 ]** — insert image: `\2`#' "$1"

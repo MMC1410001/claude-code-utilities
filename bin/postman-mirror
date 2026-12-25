@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Copy a repo's Postman files into a folder of another git repo (e.g. the QA repo) and commit
+# just that folder there.
+#
+#   postman-mirror <target-dir> <source-label> <file> [<file> ...]
+#
+# - Only <target-dir> is committed; anything else staged or modified in that repo is untouched.
+# - Pushes only if that repo had no other unpushed commits (so it never publishes someone's
+#   unrelated local work); otherwise it commits locally and says so.
+set -euo pipefail
+[[ $# -ge 3 ]] || { sed -n '2,10p' "$0"; exit 2; }
+target="$1"; label="$2"; shift 2
+mkdir -p "$target"
+target="$(cd "$target" && pwd)"
+repo="$(git -C "$target" rev-parse --show-toplevel)"
+rel="${target#"$repo"/}"
+
+for f in "$@"; do cp "$f" "$target/"; done
+if [[ ! -f "$target/README.md" ]]; then
+  cat > "$target/README.md" <<README
+# Postman collection — synced copy
+
+Synced automatically from **${label%@*}** (\`qa/postman/\`) after each commit that changes it.
+Edit the collection in that repo, not here: files in this folder are overwritten on every sync.
+
+Import into Postman: **Import** → select the \`*.postman_collection.json\` and an
+\`*.postman_environment.json\` file from this folder.
+README
+fi
+
+cd "$repo"
+git add -- "$rel"
+if git diff --cached --quiet -- "$rel"; then
+  echo "QA repo copy already up to date ($rel)"
+  exit 0
+fi
+unpushed_before="$(git rev-list --count '@{u}..HEAD' 2>/dev/null || echo none)"
+git commit -q -m "Sync Postman collection from $label" -- "$rel"
+echo "committed $rel in $(basename "$repo")"
+if [[ "$unpushed_before" == "0" ]]; then
+  git push -q && echo "pushed $(basename "$repo")" || echo "push failed; run: git -C $repo push"
+elif [[ "$unpushed_before" == "none" ]]; then
+  echo "no upstream branch set; not pushed"
+else
+  echo "not pushed: $(basename "$repo") already had $unpushed_before other unpushed commit(s). Push when ready: git -C $repo push"
+fi

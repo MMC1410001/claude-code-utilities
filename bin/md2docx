@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Markdown -> Word (.docx) with embedded images, styled headings/tables and an optional
+# real table of contents.
+#
+#   md2docx input.md [output.docx] [--toc] [--title "Doc title"]
+#
+# --toc        insert a Word table of contents and drop a hand-written "## Index"
+#              section (if the markdown has one) so it isn't duplicated
+# Images are resolved relative to the markdown file's folder.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+[[ $# -ge 1 ]] || { sed -n '2,9p' "$0"; exit 2; }
+
+input="$1"; shift
+output="${input%.md}.docx"
+if [[ $# -ge 1 && "$1" != --* ]]; then output="$1"; shift; fi
+toc=0; title=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --toc) toc=1 ;;
+    --title) title="$2"; shift ;;
+    *) echo "unknown option $1"; exit 2 ;;
+  esac
+  shift
+done
+
+command -v pandoc >/dev/null || { echo "pandoc missing: brew install pandoc"; exit 1; }
+src_dir="$(cd "$(dirname "$input")" && pwd)"
+tmp="$(mktemp -t md2docx).md"
+trap 'rm -f "$tmp"' EXIT
+
+# Drop a manual "## Index" section when a real TOC is requested.
+if [[ $toc -eq 1 ]]; then
+  awk 'BEGIN{skip=0} /^## Index[[:space:]]*$/{skip=1; next} skip && /^#{1,2} /{skip=0} !skip' "$input" > "$tmp"
+else
+  cp "$input" "$tmp"
+fi
+
+args=(--from=gfm+pipe_tables --to=docx --resource-path="$src_dir" --reference-doc="$HERE/templates/reference.docx" -o "$output")
+[[ $toc -eq 1 ]] && args+=(--toc --toc-depth=2)
+[[ -n "$title" ]] && args+=(--metadata "title=$title")
+pandoc "$tmp" "${args[@]}"
+"$HERE/.venv/bin/python" "$HERE/lib/docx_polish.py" "$output"
+echo "wrote $output"

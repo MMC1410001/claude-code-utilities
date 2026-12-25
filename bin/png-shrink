@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Shrink PNGs in place with a 48-colour palette (diagrams usually drop 60-80%).
+#   png-shrink file.png [more.png ...]
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+for f in "$@"; do
+  "$HERE/.venv/bin/python" -c "import sys; sys.path.insert(0, '$HERE/lib'); from diagram_kit import shrink_png; print('$f', shrink_png('$f') // 1024, 'KB')"
+done

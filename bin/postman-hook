@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Install a post-commit hook in a repo that runs postman-sync whenever a commit changes the
+# collection or environment files. The hook lives in .git/hooks/ (never tracked by git).
+#
+#   postman-hook <repo-dir> <collection.json> [<collection.json> ...] [--env <environment.json> ...] [--mirror <dir>]
+#   postman-hook --remove <repo-dir>
+#
+# Paths after <repo-dir> are relative to the repo. --mirror also copies the files into <dir>
+# (a folder in another git repo, e.g. the QA repo) and commits them there (bin/postman-mirror).
+# A failed sync never blocks a commit.
+set -euo pipefail
+UTILS="$(cd "$(dirname "$0")/.." && pwd)"
+MARKER="# managed-by: claude_utilities/bin/postman-hook"
+
+if [[ "${1:-}" == "--remove" ]]; then
+  hook="$(cd "$2" && git rev-parse --git-path hooks)/post-commit"
+  grep -q "$MARKER" "$hook" 2>/dev/null && rm "$hook" && echo "removed $hook" || echo "no postman-hook installed"
+  exit 0
+fi
+[[ $# -ge 2 ]] || { sed -n '2,8p' "$0"; exit 2; }
+
+repo="$(cd "$1" && git rev-parse --show-toplevel)"; shift
+collections=()
+while [[ $# -gt 0 && "$1" != --* ]]; do collections+=("$1"); shift; done
+envs=(); mirror=""
+while [[ $# -gt 0 ]]; do
+  [[ "$1" == "--env" ]] && { envs+=("$2"); shift 2; continue; }
+  [[ "$1" == "--mirror" ]] && { mirror="$(mkdir -p "$2" && cd "$2" && pwd)"; shift 2; continue; }
+  echo "unknown argument: $1"; exit 2
+done
+[[ ${#collections[@]} -gt 0 ]] || { sed -n '2,8p' "$0"; exit 2; }
+for c in "${collections[@]}"; do [[ -f "$repo/$c" ]] || { echo "not found: $repo/$c"; exit 1; }; done
+
+hook="$(cd "$repo" && git rev-parse --git-path hooks)/post-commit"
+[[ "$hook" = /* ]] || hook="$repo/$hook"
+if [[ -e "$hook" ]] && ! grep -q "$MARKER" "$hook"; then
+  echo "A different post-commit hook already exists at $hook; not overwriting it."; exit 1
+fi
+
+watched="${collections[*]}"; env_args=""
+for e in "${envs[@]+"${envs[@]}"}"; do watched="$watched $e"; env_args="$env_args --env $e"; done
+sync_lines=""
+for c in "${collections[@]}"; do
+  sync_lines="$sync_lines    \"$UTILS/bin/postman-sync\" $c$env_args || echo \"Postman sync did not run; retry: $UTILS/bin/postman-sync $c$env_args\"
+"
+done
+cat > "$hook" <<HOOK
+#!/bin/sh
+$MARKER
+# Syncs the Postman collections to your workspace after commits that change them.
+changed=\$(git diff-tree --no-commit-id --name-only -r HEAD)
+for f in $watched; do
+  if printf '%s\n' "\$changed" | grep -qx "\$f"; then
+    echo "Postman files changed: syncing..."
+$( [[ -n "$mirror" ]] && echo "    \"$UTILS/bin/postman-mirror\" \"$mirror\" \"\$(basename \"\$(git rev-parse --show-toplevel)\")@\$(git rev-parse --short HEAD)\" $watched || echo \"QA repo copy failed\"" )
+$sync_lines    break
+  fi
+done
+exit 0
+HOOK
+chmod +x "$hook"
+echo "installed $hook (watches: $watched${mirror:+; mirrors to $mirror})"
